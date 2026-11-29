@@ -41,6 +41,8 @@ import {
   invertHomepagePingTaskBindings,
   resolveDefaultHomepagePingTaskId,
   isHomepageMultiPingConfigured,
+  resolveAvailablePingTaskId,
+  substituteUnavailablePingTaskIds,
 } from "@/utils/pingTasks";
 import type { NodeViewMode } from "@/utils/themeSettings";
 
@@ -306,16 +308,28 @@ export function withLiveLatency(
 /**
  * 节点在单线路模式下显示哪条线路：单独绑过就用绑的，否则用站点的「默认线路」设置
  * （`homepageDefaultPingTaskId`，站长没设过才是电信）。
+ *
+ * 选中的线路被后台停用时（`/api/servers` 那列是 `false` → 归一成前端的 null，窗口里永远没有值）
+ * 退到线路表里第一个有数据的线路，否则卡片会一直显示「无样本」而不是换一条能看的线。
  */
-export function useSelectedTaskId(uuid: string): number {
+function useSelectedTaskIdWith(
+  uuid: string,
+  availableTaskIds: readonly number[],
+): number {
   const { homepagePingBindings, homepageDefaultPingTaskId } = useThemeSettings();
   return useMemo(() => {
     const byClient = invertHomepagePingTaskBindings(homepagePingBindings);
-    return (
+    return resolveAvailablePingTaskId(
       byClient.get(uuid) ??
-      resolveDefaultHomepagePingTaskId(homepageDefaultPingTaskId)
+        resolveDefaultHomepagePingTaskId(homepageDefaultPingTaskId),
+      availableTaskIds,
     );
-  }, [homepageDefaultPingTaskId, homepagePingBindings, uuid]);
+  }, [availableTaskIds, homepageDefaultPingTaskId, homepagePingBindings, uuid]);
+}
+
+export function useSelectedTaskId(uuid: string): number {
+  const samples = usePingSamples(uuid, true);
+  return useSelectedTaskIdWith(uuid, listSubstitutePingTaskIds(samples));
 }
 
 /**
@@ -328,7 +342,8 @@ export function useHomepagePingOverview(_viewMode: NodeViewMode): void {
 
 export function useNodePingOverview(uuid: string, enabled = true): PingOverviewItem {
   const samples = usePingSamples(uuid, enabled);
-  const taskId = useSelectedTaskId(uuid);
+  // 已经在手的样本直接算可用线路，免得为了这件事再订阅一次历史缓冲区。
+  const taskId = useSelectedTaskIdWith(uuid, listSubstitutePingTaskIds(samples));
   return useMemo(
     () =>
       enabled
@@ -343,7 +358,7 @@ export function useNodePingOverviewLines(
   enabled = true,
 ): HomepagePingLine[] {
   const samples = usePingSamples(uuid, enabled);
-  const taskIds = useNodeMultiPingTaskIds(uuid);
+  const taskIds = useNodeMultiPingTaskIdsWith(uuid, listSubstitutePingTaskIds(samples));
   const carrierNames = useCarrierNames();
   const lang = useLang();
   return useMemo(
@@ -372,24 +387,40 @@ export function useAllPingLineOverrides(): PingLineOverridesByNode {
 }
 
 /**
- * 多线路模式下这台节点实际显示哪几条线路，三层叠：站点的 `homepageMultiPingTaskIds` 打底 →
- * 站长存到后端的逐节点换线（`homepagePingLineOverrides`）→ 本机在卡片上换过的行
- * （`pingLineOverrideStore`）。取数（上面的 `useNodePingOverviewLines`）和卡片排行
- * （`useNodeCardModel`）必须共用这一份，否则会出现「行上写着电信、画的是联通」。
- * 条数仍由站点设置决定，只能换、不能加减。
+ * 多线路模式下这台节点实际显示哪几条线路，三层叠：
+ *
+ * 1. 站点的 `homepageMultiPingTaskIds` 打底，先按「这台节点有没有这条线路的数据」替补一轮
+ *    （后台停用联通后，自定义节点顶到它那一格 —— 见 `substituteUnavailablePingTaskIds`）；
+ * 2. 站长存到后端的逐节点换线（`homepagePingLineOverrides`）；
+ * 3. 本机在卡片上换过的行（`pingLineOverrideStore`）。
+ *
+ * 取数（`useNodePingOverviewLines`）和卡片排行（`useNodeCardModel`）必须共用这一份，否则会出现
+ * 「行上写着电信、画的是联通」。条数仍由站点设置决定，只能换、不能加减。
+ *
+ * 手动换线压在最上面：站长/访客明确选过的线路不再被自动替补覆盖。
  */
-export function useNodeMultiPingTaskIds(uuid: string): readonly number[] {
+function useNodeMultiPingTaskIdsWith(
+  uuid: string,
+  availableTaskIds: readonly number[],
+): readonly number[] {
   const { homepageMultiPingTaskIds, homepagePingLineOverrides } = useThemeSettings();
   const siteOverrides = nodePingLineOverrides(homepagePingLineOverrides, uuid);
   const localOverrides = useNodePingLineOverrides(uuid);
-  return useMemo(
-    () =>
-      resolveNodePingLineTaskIds(
-        resolveNodePingLineTaskIds(homepageMultiPingTaskIds, siteOverrides),
-        localOverrides,
-      ),
-    [homepageMultiPingTaskIds, localOverrides, siteOverrides],
-  );
+  return useMemo(() => {
+    const substituted = substituteUnavailablePingTaskIds(
+      homepageMultiPingTaskIds,
+      availableTaskIds,
+    );
+    return resolveNodePingLineTaskIds(
+      resolveNodePingLineTaskIds(substituted, siteOverrides),
+      localOverrides,
+    );
+  }, [homepageMultiPingTaskIds, availableTaskIds, localOverrides, siteOverrides]);
+}
+
+export function useNodeMultiPingTaskIds(uuid: string): readonly number[] {
+  const samples = usePingSamples(uuid, true);
+  return useNodeMultiPingTaskIdsWith(uuid, listSubstitutePingTaskIds(samples));
 }
 
 const EMPTY_TASK_IDS: readonly number[] = [];
@@ -417,6 +448,40 @@ export function listAvailablePingTaskIds(
 
 export function useAvailablePingTaskIds(uuid: string, enabled = true): readonly number[] {
   return listAvailablePingTaskIds(usePingSamples(uuid, enabled));
+}
+
+/** 自定义槽位（`node_1`~`node_4`）的线路 id。替补时优先用它们。 */
+const CUSTOM_PING_TASK_IDS = CARRIER_TASKS.filter((task) =>
+  task.key.startsWith("node_"),
+).map((task) => task.id);
+const CUSTOM_PING_TASK_ID_SET: ReadonlySet<number> = new Set(CUSTOM_PING_TASK_IDS);
+
+const substituteTaskIdsCache = new WeakMap<object, readonly number[]>();
+
+/**
+ * 替补用的线路顺序：**自定义槽位优先**，其余按线路表顺序。
+ *
+ * 为什么不是纯线路表顺序：三网格子的语义是「到某个探测点的延迟」，站长停掉联通之后想接上的是
+ * 自己配的那个探测节点（`node_1`~`4`），不是夹在中间的 BGP。官方默认主题按 `THREE_NET_DEFS`
+ * 顺序补位，bd（id 4）排在 node 之前 —— 只配了三网 + 自定义节点的站点在两边结果一样，配了 BGP
+ * 探测的站点这里会把自定义节点提前。站长要反过来，把 BGP 直接选进 `homepageMultiPingTaskIds` 即可。
+ *
+ * 入参取 `listAvailablePingTaskIds` 的返回值（按缓冲区缓存过），结果也按它缓存，同一份缓冲区
+ * 拿到的是同一个数组引用，可以安全进 `useMemo` 依赖。
+ */
+export function listSubstitutePingTaskIds(
+  samples: readonly PingLiveSample[],
+): readonly number[] {
+  const available = listAvailablePingTaskIds(samples);
+  if (available.length === 0) return available;
+  const cached = substituteTaskIdsCache.get(available);
+  if (cached) return cached;
+  const ordered = [
+    ...available.filter((taskId) => CUSTOM_PING_TASK_ID_SET.has(taskId)),
+    ...available.filter((taskId) => !CUSTOM_PING_TASK_ID_SET.has(taskId)),
+  ];
+  substituteTaskIdsCache.set(available, ordered);
+  return ordered;
 }
 
 /**

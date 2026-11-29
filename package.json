@@ -1,7 +1,7 @@
 {
   "name": "cfsm-theme-luminalite",
   "private": true,
-  "version": "2.1.6",
+  "version": "2.1.7",
   "type": "module",
   "description": "CFSM-Theme-LuminaLite: a CF-Server-Monitor theme based on CFSM-Theme-LuminaPlus (ported from Komari-Theme-LuminaPlus), styled after CFSM-SAO by WAOR",
   "author": "Vegas7 (based on LuminaPlus by codex&shark&shanyang and SAO by WAOR)",

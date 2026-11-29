@@ -173,6 +173,66 @@ export function resolveHomepagePingTaskIdsByClient(
   return selectedTaskIdsByClient;
 }
 
+/**
+ * 站点选的线路在这台节点上**根本没有数据**时，用别的线路替补，条数保持不变。
+ *
+ * 为什么需要：后端把停用的探测线路整列下发 `false`（`isDisabledProbeMetric`），主题的
+ * `probeLatency` 把它归一成 `null`，于是「这条线路被停用」和「这一轮没测到」同形。站点设置里
+ * 写死的三网（默认 `[1,2,3]`）就会让停用那一格永远停在一行「无样本」上，自定义节点
+ * （线路 id 5~8）永远轮不到 —— 官方默认主题的口径是「有数据的优先，不够条数再拿停用的补位」，
+ * 这里按同一口径实现。
+ *
+ * `availableTaskIds` 必须按线路表顺序排好（`listAvailablePingTaskIds` 给的正是这个顺序），
+ * 替补从它依次取，取过的线路不会再被后面的格子重复选中。
+ *
+ * 三种边界：
+ * - `availableTaskIds` 为空（刚上线、窗口还没铺开、后端关了详细 ping）→ 原样返回，
+ *   否则每来一帧数据都可能把线路换一遍；
+ * - 可用线路不够铺满条数 → 被替掉的线路按原顺序补回尾部，条数不变、格子不塌；
+ * - 全都可用 → 只返回拷贝，一格都不动。
+ */
+export function substituteUnavailablePingTaskIds(
+  siteTaskIds: readonly number[],
+  availableTaskIds: readonly number[],
+): number[] {
+  if (siteTaskIds.length === 0) return [];
+  if (availableTaskIds.length === 0) return [...siteTaskIds];
+
+  const available = new Set(availableTaskIds);
+  const kept: number[] = [];
+  const dropped: number[] = [];
+  for (const taskId of siteTaskIds) {
+    // 站点设置理论上已经去重，这里再挡一次：同一条线路占两格是没意义的。
+    if (available.has(taskId) && !kept.includes(taskId)) kept.push(taskId);
+    else dropped.push(taskId);
+  }
+
+  const usedByKept = new Set(kept);
+  const substitutes = availableTaskIds.filter((taskId) => !usedByKept.has(taskId));
+  const result = [...kept, ...substitutes].slice(0, siteTaskIds.length);
+
+  // 有数据的线路不够铺满站点设置的条数：把停用的按原顺序补回去，别让卡片少一行。
+  for (const taskId of dropped) {
+    if (result.length >= siteTaskIds.length) break;
+    result.push(taskId);
+  }
+  return result.slice(0, siteTaskIds.length);
+}
+
+/**
+ * 单线路模式：选中的线路停用时退到线路表里第一个有数据的线路。
+ *
+ * 一台节点一条数据都没有时保持原样 —— 此时换到哪条都是空的，换线只会让卡片上的线路名闪。
+ */
+export function resolveAvailablePingTaskId(
+  selectedTaskId: number,
+  availableTaskIds: readonly number[],
+): number {
+  if (availableTaskIds.length === 0) return selectedTaskId;
+  if (availableTaskIds.includes(selectedTaskId)) return selectedTaskId;
+  return availableTaskIds[0] ?? selectedTaskId;
+}
+
 export function resolveHomepagePingSelections(
   clientUuids: string[],
   bindings: HomepagePingTaskBindings,
