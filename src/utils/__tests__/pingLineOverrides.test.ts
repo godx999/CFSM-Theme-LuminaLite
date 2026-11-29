@@ -108,9 +108,18 @@ describe("listAvailablePingTaskIds", () => {
     ping: { ...EMPTY_CARRIER_PING, ...values },
   });
 
-  it("lists lines with at least one value (failed probes count) in carrier-table order", () => {
+  it("lists lines the node is probing right now (failed probes count) in carrier-table order", () => {
+    // 只看最新那次采样（time 2）：ct 失败(-1) 与 cu 仍算在探测，node_2 只出现在更早的样本里、
+    // 最新一次已经没有值了，按「停用」处理 —— 停用后窗口里会残留旧点，不能再按「任意样本有值」
+    // 判定（线上站点就是这么把停用的联通当成还在工作的）。
     const samples = [sample(1, { cu: 30, node_2: 12 }), sample(2, { ct: -1, cu: 31 })];
-    expect(listAvailablePingTaskIds(samples)).toEqual([1, 2, 6]);
+    expect(listAvailablePingTaskIds(samples)).toEqual([1, 2]);
+  });
+
+  it("ignores values that only exist in older samples", () => {
+    const samples = [sample(1, { cu: 28, cm: 35 }), sample(2, { ct: 40, lossCm: 0 })];
+    // cu 在最新一次里 ping/loss 都为空 → 停用；cm 靠 loss 仍算在探测。
+    expect(listAvailablePingTaskIds(samples)).toEqual([1, 3]);
   });
 
   it("returns the same array for the same buffer", () => {
