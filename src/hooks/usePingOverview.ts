@@ -426,12 +426,37 @@ export function useNodeMultiPingTaskIds(uuid: string): readonly number[] {
 const EMPTY_TASK_IDS: readonly number[] = [];
 const availableTaskIdsCache = new WeakMap<object, readonly number[]>();
 
+/** 缓冲区里时间戳最大的那个样本。不依赖调用方给的顺序，WS 与窗口合并后顺序不保证。 */
+function latestSample(
+  samples: readonly PingLiveSample[],
+): PingLiveSample | null {
+  let latest: PingLiveSample | null = null;
+  for (const sample of samples) {
+    if (!latest || sample.time > latest.time) latest = sample;
+  }
+  return latest;
+}
+
 /**
- * 这台节点有数据的线路（缓冲区里至少一个样本有值，探测失败的负值也算），按线路表顺序。
+ * 这条线路在最新一次采样里**还在探测**吗。
  *
- * 卡片线路切换菜单只列这些：后端对没配探测目标的槽位下发 `false`（→ null），那几条对这台节点
- * 永远是空的，换过去只会是一行「无样本」——「没数据就不展示」是站长定的口径。
- * 按样本数组缓存，同一份缓冲区返回同一个数组。
+ * 后端对停用/没配目标的线路整列下发 `false`，`probeLatency()` 与 `probeLoss()` 都归一成
+ * `null`，所以「停用」的特征是 **ping 与 loss 同时为 null**；而「这一轮探测超时」时 loss
+ * 仍有值（后端会给出 0~100 的丢包率），ping 才是 null。
+ *
+ * 不能按「缓冲区里出现过值」判定：停用之后窗口里还留着停用前的历史点（实测站点上 20 个点里
+ * 有 17 个是旧值），那会让停用的线路看起来还在工作，既躲过替补、又照旧值画出柱子。
+ */
+function isProbingNow(sample: PingLiveSample, task: (typeof CARRIER_TASKS)[number]) {
+  if (sample.ping[task.key] != null) return true;
+  return sample.ping[CARRIER_LOSS_KEYS[task.key]] != null;
+}
+
+/**
+ * 这台节点**当前**在探测的线路，按线路表顺序。
+ *
+ * 卡片线路切换菜单只列这些：后端对停用的槽位下发 `false`，换过去只会是一行「无样本」——
+ * 「没数据就不展示」是站长定的口径。按样本数组缓存，同一份缓冲区返回同一个数组。
  */
 export function listAvailablePingTaskIds(
   samples: readonly PingLiveSample[],
@@ -439,9 +464,10 @@ export function listAvailablePingTaskIds(
   if (samples.length === 0) return EMPTY_TASK_IDS;
   const cached = availableTaskIdsCache.get(samples);
   if (cached) return cached;
-  const taskIds = CARRIER_TASKS.filter((task) =>
-    samples.some((sample) => sample.ping[task.key] != null),
-  ).map((task) => task.id);
+  const latest = latestSample(samples);
+  const taskIds = latest
+    ? CARRIER_TASKS.filter((task) => isProbingNow(latest, task)).map((task) => task.id)
+    : [];
   availableTaskIdsCache.set(samples, taskIds);
   return taskIds;
 }

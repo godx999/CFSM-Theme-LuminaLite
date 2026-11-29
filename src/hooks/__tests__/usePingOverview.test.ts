@@ -3,9 +3,12 @@ import {
   buildPingBuckets,
   HOMEPAGE_PING_BUCKET_COUNT,
   buildPingOverviewItem,
+  listAvailablePingTaskIds,
+  listSubstitutePingTaskIds,
   resolveHomepagePingRequestMode,
   withLiveLatency,
 } from "@/hooks/usePingOverview";
+import { substituteUnavailablePingTaskIds } from "@/utils/pingTasks";
 import type { PingLiveSample } from "@/services/pingLiveStore";
 import { EMPTY_CARRIER_PING } from "@/types/cfsm";
 
@@ -462,5 +465,58 @@ describe("withLiveLatency", () => {
   it("值没变就返回原对象，不白白触发重渲染", () => {
     expect(withLiveLatency(item, live({ ct: 30 }), 1)).toBe(item);
     expect(withLiveLatency(item, null, 1)).toBe(item);
+  });
+});
+
+/**
+ * 「停用」与「本轮超时」归一之后都长成 null，但窗口里还留着停用前的历史点 ——
+ * 这是线上站点（HK-独角鲸）的真实形态：20 个点里 17 个是旧值，只有最后 3 个是 false。
+ * 按「缓冲区里出现过值」判定会把停用线路当成还在工作，既躲过替补、又照旧值画柱子。
+ */
+describe("当前在探测的线路（停用判定）", () => {
+  function stoppedUnicom(): PingLiveSample[] {
+    const samples: PingLiveSample[] = [];
+    // 前 17 个点：联通还有值（停用之前采集的）。
+    for (let minutesAgo = 19; minutesAgo >= 3; minutesAgo -= 1) {
+      samples.push(
+        sample(minutesAgo, {
+          ct: 37,
+          cu: 28,
+          cm: 35,
+          bd: 48,
+          lossCt: 0,
+          lossCu: 0,
+          lossCm: 0,
+          lossBd: 0,
+        }),
+      );
+    }
+    // 最新 3 个点：联通 ping 与 loss 同时为 null（后端下发 false 归一而来）。
+    for (let minutesAgo = 2; minutesAgo >= 0; minutesAgo -= 1) {
+      samples.push(
+        sample(minutesAgo, { ct: 43, cm: 34, bd: 50, lossCt: 0, lossCm: 0, lossBd: 0 }),
+      );
+    }
+    return samples;
+  }
+
+  it("窗口里剩着历史值也算停用：只看最新一次采样", () => {
+    // 联通(2) 不该出现；node_1~4 一直是 false；有数据的是电信(1) / 移动(3) / BGP(4)
+    expect(listAvailablePingTaskIds(stoppedUnicom())).toEqual([1, 3, 4]);
+  });
+
+  it("停掉联通后 BGP 槽位顶上来（站长把 BGP 改名成「ID」）", () => {
+    const ordered = listSubstitutePingTaskIds(stoppedUnicom());
+    expect(ordered).toEqual([1, 3, 4]);
+    expect(substituteUnavailablePingTaskIds([1, 2, 3], ordered)).toEqual([1, 3, 4]);
+  });
+
+  it("这一轮超时不算停用：loss 还有值时线路仍在探测", () => {
+    const samples = [sample(2, { ct: 40, cu: 30 }), sample(0, { ct: 40, lossCu: 100 })];
+    expect(listAvailablePingTaskIds(samples)).toContain(2);
+  });
+
+  it("全部线路都停用时返回空，调用方据此不做替补", () => {
+    expect(listAvailablePingTaskIds([sample(1, {}), sample(0, {})])).toEqual([]);
   });
 });
